@@ -1,0 +1,335 @@
+
+import json
+import os
+import sys
+
+import numpy as np
+
+from env import TrafficLightEnv
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+RES, PLOTS = os.path.join(HERE, "results"), os.path.join(HERE, "plots")
+os.makedirs(RES, exist_ok=True)
+os.makedirs(PLOTS, exist_ok=True)
+
+SEEDS = [0, 1, 2, 3, 4]
+EPISODES = 2000
+REWARD_SCALE = 100.0           # rewards are divided by this inside the agent (Q-values stay O(10))
+Q_MAX, Y_STEPS = 20, 2
+N_STATES = (Q_MAX + 1) ** 2 * 2 * (Y_STEPS + 1)
+EVAL_SEEDS = [10_000 + i for i in range(30)]   # identical evaluation episodes for every policy
+
+
+# ----------------------------------------------------------------------------
+# helpers
+# ----------------------------------------------------------------------------
+def s_idx(o):
+    return ((int(o[0]) * (Q_MAX + 1) + int(o[1])) * 2 + int(o[2])) * (Y_STEPS + 1) + int(o[3])
+
+
+def eps_greedy(Q, s, eps, rng):
+    if rng.random() < eps:
+        return int(rng.integers(2))
+    q = Q[s]
+    if q[0] == q[1]:
+        return int(rng.integers(2))
+    return int(q[1] > q[0])
+
+
+def train(alg, seed, episodes=EPISODES, alpha=0.1, gamma=0.95, eps0=1.0, eps_min=0.05,
+          decay_frac=0.7, env_kw=None):
+    """Train one agent. eps decays geometrically from eps0 to eps_min over decay_frac*episodes."""
+    env = TrafficLightEnv(**(env_kw or {}))
+    rng = np.random.default_rng(seed)
+    Q = np.zeros((N_STATES, 2))
+    decay = (eps_min / eps0) ** (1.0 / (decay_frac * episodes))
+    returns = np.zeros(episodes)
+    eps = eps0
+    for ep in range(episodes):
+        o, _ = env.reset(seed=seed if ep == 0 else None)   # seeded once -> deterministic stream
+        s = s_idx(o)
+        a = eps_greedy(Q, s, eps, rng)
+        G, done = 0.0, False
+        while not done:
+            o2, r, term, trunc, _ = env.step(a)
+            s2 = s_idx(o2)
+            a2 = eps_greedy(Q, s2, eps, rng)
+            # time-limit truncation is NOT a true terminal state -> always bootstrap
+            nxt = Q[s2].max() if alg == "qlearning" else Q[s2, a2]
+            Q[s, a] += alpha * (r / REWARD_SCALE + gamma * nxt - Q[s, a])
+            G += r
+            s, a = s2, a2
+            done = term or trunc
+        returns[ep] = G
+        eps = max(eps_min, eps * decay)
+    return Q, returns
+
+
+def greedy_policy(Q):
+    return lambda o, t: int(Q[s_idx(o)][1] > Q[s_idx(o)][0])
+
+
+def fixed_policy(green_ns, green_ew):
+    """Fixed-time controller: NS stays green `green_ns` steps, EW `green_ew` steps (yellow handled by env)."""
+    state = {"timer": 0}
+
+    def pol(o, t):
+        if t == 0:
+            state["timer"] = 0
+        if o[3] > 0:                       # yellow running
+            return 0
+        state["timer"] += 1
+        limit = green_ns if o[2] == 0 else green_ew
+        if state["timer"] > limit:
+            state["timer"] = 0
+            return 1
+        return 0
+    return pol
+
+
+def rollout(policy, env_kw=None, seed=0, record=False):
+    env = TrafficLightEnv(**(env_kw or {}))
+    o, _ = env.reset(seed=seed)
+    done, t, G = False, 0, 0.0
+    traj = []
+    sw = 0
+    green = [0, 0]
+    qsum = 0.0
+    atcap = 0
+    while not done:
+        a = policy(o, t)
+        o2, r, term, trunc, info = env.step(a)
+        sw += info["switched"]
+        if o2[3] == 0 and not info["switched"]:
+            green[int(o2[2])] += 1
+        qsum += o2[0] + o2[1]
+        atcap += int(o2[0] >= env.max_q or o2[1] >= env.max_q)
+        G += r
+        if record:
+            traj.append((int(o2[0]), int(o2[1]), int(o2[2]), int(o2[3]), a))
+        o, t, done = o2, t + 1, term or trunc
+    out = dict(ret=G, switches=sw, mean_q=qsum / t, ns_share=green[0] / max(1, sum(green)),
+               cap_frac=atcap / t)
+    if record:
+        out["traj"] = traj
+    return out
+
+
+def evaluate(policy_factory, env_kw=None):
+    rs = [rollout(policy_factory(), env_kw, s) for s in EVAL_SEEDS]
+    return {k: float(np.mean([r[k] for r in rs])) for k in rs[0]}
+
+
+def save(name, obj):
+    with open(os.path.join(RES, name + ".json"), "w") as f:
+        json.dump(obj, f)
+
+
+def load(name):
+    with open(os.path.join(RES, name + ".json")) as f:
+        return json.load(f)
+
+
+# ----------------------------------------------------------------------------
+# experiments
+# ----------------------------------------------------------------------------
+def exp_main():
+    out = {"curves": {}, "eval": {}, "sweep": {}}
+    for alg in ["qlearning", "sarsa"]:
+        curves, evals = [], []
+        for sd in SEEDS:
+            Q, rets = train(alg, sd)
+            curves.append(rets.tolist())
+            evals.append(evaluate(lambda Q=Q: greedy_policy(Q)))
+            if sd == 0:
+                np.save(os.path.join(RES, f"Q_{alg}_main.npy"), Q)
+            print(alg, sd, evals[-1]["ret"])
+        out["curves"][alg] = curves
+        out["eval"][alg] = evals
+    out["eval"]["fixed_50_50"] = evaluate(lambda: fixed_policy(10, 10))
+    # --- hyper-parameter sweeps (3 seeds, 1500 episodes) -------------------
+    for alg in ["qlearning", "sarsa"]:
+        for alpha in [0.02, 0.1, 0.5]:
+            v = [evaluate(lambda Q=Q: greedy_policy(Q))["ret"]
+                 for Q in (train(alg, sd, 1500, alpha=alpha)[0] for sd in SEEDS[:3])]
+            out["sweep"][f"{alg}|alpha|{alpha}"] = v
+        for frac in [0.2, 0.5, 0.9]:     # fraction of training over which epsilon decays
+            v = [evaluate(lambda Q=Q: greedy_policy(Q))["ret"]
+                 for Q in (train(alg, sd, 1500, decay_frac=frac)[0] for sd in SEEDS[:3])]
+            out["sweep"][f"{alg}|decay|{frac}"] = v
+        print("sweep done", alg)
+    save("main", out)
+
+
+ASYM = dict(lam_ns=1.2, lam_ew=0.4)
+
+
+def exp_asym():
+    out = {"rl": [], "fixed_50_50": evaluate(lambda: fixed_policy(10, 10), ASYM),
+           "fixed_75_25": evaluate(lambda: fixed_policy(15, 5), ASYM)}
+    for sd in SEEDS:
+        Q, rets = train("qlearning", sd, env_kw=ASYM)
+        out["rl"].append(evaluate(lambda Q=Q: greedy_policy(Q), ASYM))
+        if sd == 0:
+            np.save(os.path.join(RES, "Q_asym.npy"), Q)
+            out["traj_rl"] = rollout(greedy_policy(Q), ASYM, 10_000, True)["traj"]
+            out["traj_fixed"] = rollout(fixed_policy(10, 10), ASYM, 10_000, True)["traj"]
+        print("asym", sd, out["rl"][-1])
+    save("asym", out)
+
+
+def exp_switch():
+    out = {}
+    for c in [0, 2, 5, 10, 20, 50, 100, 200]:
+        kw = dict(c_switch=float(c))
+        res = []
+        for sd in SEEDS[:3]:
+            Q, _ = train("qlearning", sd, env_kw=kw)
+            res.append(evaluate(lambda Q=Q: greedy_policy(Q), kw))
+            if sd == 0 and c in (0, 20, 200):
+                out[f"traj_{c}"] = rollout(greedy_policy(Q), kw, 10_000, True)["traj"]
+        out[str(c)] = res
+        out[f"fixed_{c}"] = evaluate(lambda: fixed_policy(10, 10), kw)
+        print("switch", c, np.mean([r["switches"] for r in res]), np.mean([r["mean_q"] for r in res]))
+    save("switch", out)
+
+
+def exp_gamma():
+    out = {}
+    for g in [0.2, 0.95]:
+        res = []
+        for sd in SEEDS:
+            Q, _ = train("qlearning", sd, gamma=g, env_kw=ASYM)
+            res.append(evaluate(lambda Q=Q: greedy_policy(Q), ASYM))
+            if sd == 0:
+                np.save(os.path.join(RES, f"Q_gamma_{g}.npy"), Q)
+                out[f"traj_{g}"] = rollout(greedy_policy(Q), ASYM, 10_000, True)["traj"]
+        out[str(g)] = res
+        print("gamma", g, np.mean([r["mean_q"] for r in res]), np.mean([r["cap_frac"] for r in res]))
+    # diagnostics: (a) is gamma=0.95 just under-trained?  (b) same comparison on the default traffic mix
+    out["long_0.95"] = [evaluate(lambda Q=Q: greedy_policy(Q), ASYM)
+                        for Q in (train("qlearning", sd, 8000, gamma=0.95, env_kw=ASYM)[0] for sd in SEEDS[:3])]
+    for g in [0.2, 0.95]:
+        out[f"default_{g}"] = [evaluate(lambda Q=Q: greedy_policy(Q))
+                               for Q in (train("qlearning", sd, gamma=g)[0] for sd in SEEDS)]
+    save("gamma", out)
+
+
+# ----------------------------------------------------------------------------
+# plots
+# ----------------------------------------------------------------------------
+def roll(x, w=50):
+    c = np.cumsum(np.insert(x, 0, 0.0))
+    return (c[w:] - c[:-w]) / w
+
+
+def make_plots():
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    plt.rcParams.update({"font.size": 9, "axes.grid": True, "grid.alpha": .3})
+    C = {"qlearning": "#1f77b4", "sarsa": "#d62728"}
+
+    # ---- 1. smoothed learning curves -------------------------------------
+    m = load("main")
+    fig, ax = plt.subplots(figsize=(6.4, 3.6))
+    for alg, lab in [("qlearning", "Q-Learning"), ("sarsa", "SARSA")]:
+        sm = np.array([roll(np.array(c)) for c in m["curves"][alg]])
+        x = np.arange(sm.shape[1]) + 50
+        mu, sd = sm.mean(0), sm.std(0)
+        ax.plot(x, mu, color=C[alg], label=lab)
+        ax.fill_between(x, mu - sd, mu + sd, color=C[alg], alpha=.2)
+    ax.axhline(m["eval"]["fixed_50_50"]["ret"], color="k", ls="--", label="Fixed 50/50 (greedy eval)")
+    ax.set_xlabel("episode"); ax.set_ylabel("training return (50-ep rolling mean)")
+    ax.set_title("Learning curves, mean ± std over 5 seeds (ε-greedy returns)")
+    ax.legend(); fig.tight_layout(); fig.savefig(f"{PLOTS}/01_learning_curves.png", dpi=170); plt.close(fig)
+
+    # ---- 2. hyper-parameter sweeps --------------------------------------
+    fig, axs = plt.subplots(1, 2, figsize=(6.8, 3.0), sharey=True)
+    for ax, key, vals, ttl in [(axs[0], "alpha", [0.02, 0.1, 0.5], "learning rate α"),
+                               (axs[1], "decay", [0.2, 0.5, 0.9], "ε-decay horizon (frac. of training)")]:
+        for alg, lab in [("qlearning", "Q-Learning"), ("sarsa", "SARSA")]:
+            mu = [np.mean(m["sweep"][f"{alg}|{key}|{v}"]) for v in vals]
+            sd = [np.std(m["sweep"][f"{alg}|{key}|{v}"]) for v in vals]
+            ax.errorbar(range(3), mu, sd, marker="o", capsize=3, color=C[alg], label=lab)
+        ax.set_xticks(range(3)); ax.set_xticklabels(vals); ax.set_xlabel(ttl)
+    axs[0].set_ylabel("greedy eval return"); axs[0].legend()
+    fig.tight_layout(); fig.savefig(f"{PLOTS}/02_hyperparam_sweeps.png", dpi=170); plt.close(fig)
+
+    # ---- 3. policy heat-maps (default env, Q-learning) --------------------
+    def policy_maps(Qfile, name, title):
+        Q = np.load(os.path.join(RES, Qfile))
+        fig, axs = plt.subplots(1, 2, figsize=(6.6, 3.0))
+        for ph, ax in zip([0, 1], axs):
+            g = np.zeros((Q_MAX + 1, Q_MAX + 1))
+            for a in range(Q_MAX + 1):
+                for b in range(Q_MAX + 1):
+                    s = s_idx([a, b, ph, 0]); g[b, a] = int(Q[s][1] > Q[s][0])
+            ax.imshow(g, origin="lower", cmap="coolwarm", vmin=0, vmax=1)
+            ax.set_xlabel("q_NS"); ax.set_ylabel("q_EW")
+            ax.set_title(f"{'NS' if ph == 0 else 'EW'} green: red = SWITCH", fontsize=8)
+        fig.suptitle(title, fontsize=9); fig.tight_layout()
+        fig.savefig(f"{PLOTS}/{name}", dpi=170); plt.close(fig)
+    policy_maps("Q_qlearning_main.npy", "03_policy_heatmap_symmetric.png", "Learned policy (λ_NS=0.8, λ_EW=0.4)")
+    policy_maps("Q_asym.npy", "04_policy_heatmap_asymmetric.png", "Learned policy (λ_NS=1.2, λ_EW=0.4)")
+
+    # ---- 5. Exp.1 asymmetric: rollouts + 2D trajectory + green share -------
+    a = load("asym")
+    fig, axs = plt.subplots(1, 3, figsize=(10, 3.1))
+    for tr, lab, col in [(a["traj_fixed"], "fixed 50/50", "gray"), (a["traj_rl"], "Q-learning", "C0")]:
+        T = np.array(tr)
+        axs[0].plot(T[:, 0], label=f"q_NS {lab}", color=col, lw=1.2, ls="-" if lab != "fixed 50/50" else "--")
+        axs[1].plot(T[:, 0], T[:, 1], color=col, lw=.8, alpha=.8, label=lab)
+        axs[1].scatter(T[0, 0], T[0, 1], color=col, marker="o", s=25)
+    axs[0].set_xlabel("step"); axs[0].set_ylabel("q_NS"); axs[0].set_title("NS queue over one episode"); axs[0].legend(fontsize=7)
+    axs[1].set_xlabel("q_NS"); axs[1].set_ylabel("q_EW"); axs[1].set_title("2D queue trajectory (dot = start)"); axs[1].legend(fontsize=7)
+    names = ["Fixed 50/50", "Fixed 75/25", "Q-learning"]
+    shares = [a["fixed_50_50"]["ns_share"], a["fixed_75_25"]["ns_share"], np.mean([r["ns_share"] for r in a["rl"]])]
+    mq = [a["fixed_50_50"]["mean_q"], a["fixed_75_25"]["mean_q"], np.mean([r["mean_q"] for r in a["rl"]])]
+    axs[2].bar(names, shares, color=["gray", "silver", "C0"])
+    for i, (s, q) in enumerate(zip(shares, mq)):
+        axs[2].text(i, s + .02, f"mean q={q:.1f}", ha="center", fontsize=7)
+    axs[2].set_ylim(0, 1); axs[2].set_ylabel("NS share of green time"); axs[2].set_title("Green-time allocation")
+    fig.tight_layout(); fig.savefig(f"{PLOTS}/05_asymmetric_traffic.png", dpi=170); plt.close(fig)
+
+    # ---- 6. Exp.2 switching cost ----------------------------------------
+    s = load("switch"); cs = [0, 2, 5, 10, 20, 50, 100, 200]
+    fig, axs = plt.subplots(1, 3, figsize=(10, 3.0))
+    sw = [np.mean([r["switches"] for r in s[str(c)]]) for c in cs]
+    swsd = [np.std([r["switches"] for r in s[str(c)]]) for c in cs]
+    mq = [np.mean([r["mean_q"] for r in s[str(c)]]) for c in cs]
+    axs[0].errorbar(cs, sw, swsd, marker="o", capsize=3); axs[0].axhline(s["fixed_2"]["switches"], color="gray", ls="--", label="fixed 50/50")
+    axs[0].set_xscale("symlog", linthresh=5); axs[0].set_xlim(0, 300); axs[0].set_xlabel("c_switch"); axs[0].set_ylabel("phase switches / episode"); axs[0].legend(); axs[0].set_title("Chattering vs switch cost")
+    axs[1].plot(cs, mq, marker="o"); axs[1].set_xscale("symlog", linthresh=5); axs[1].set_xlim(0, 300); axs[1].set_xlabel("c_switch"); axs[1].set_ylabel("mean total queue"); axs[1].set_title("Queue price of fewer switches")
+    for c, col, off in [(0, "C3", 0), (20, "C2", .04), (200, "C0", .08)]:
+        T = np.array(s[f"traj_{c}"])
+        axs[2].step(range(len(T)), T[:, 2] + off, color=col, lw=1, label=f"c_switch={c}")
+    axs[2].set_xlim(0, 120); axs[2].set_yticks([0, 1]); axs[2].set_yticklabels(["NS green", "EW green"])
+    axs[2].set_xlabel("step"); axs[2].set_title("Phase signal (first 120 steps)"); axs[2].legend(fontsize=7)
+    fig.tight_layout(); fig.savefig(f"{PLOTS}/06_switch_cost_ablation.png", dpi=170); plt.close(fig)
+
+    # ---- 7. Exp.3 gamma ---------------------------------------------------
+    g = load("gamma")
+    fig, axs = plt.subplots(1, 3, figsize=(10, 3.0))
+    for gm, col in [("0.2", "C1"), ("0.95", "C0")]:
+        T = np.array(g[f"traj_{gm}"])
+        axs[0].plot(T[:, 0], color=col, lw=1, label=f"γ={gm}")
+        axs[1].plot(T[:, 1], color=col, lw=1, label=f"γ={gm}")
+    axs[0].set_title("q_NS (heavy road)"); axs[1].set_title("q_EW (light road)")
+    for ax in axs[:2]:
+        ax.set_xlabel("step"); ax.set_ylabel("queue"); ax.legend(fontsize=7)
+    labs = ["mean queue", "steps at cap (%)", "switches/ep"]
+    v02 = [np.mean([r["mean_q"] for r in g["0.2"]]), 100 * np.mean([r["cap_frac"] for r in g["0.2"]]), np.mean([r["switches"] for r in g["0.2"]])]
+    v95 = [np.mean([r["mean_q"] for r in g["0.95"]]), 100 * np.mean([r["cap_frac"] for r in g["0.95"]]), np.mean([r["switches"] for r in g["0.95"]])]
+    x = np.arange(3)
+    axs[2].bar(x - .2, v02, .4, color="C1", label="γ=0.2"); axs[2].bar(x + .2, v95, .4, color="C0", label="γ=0.95")
+    axs[2].set_xticks(x); axs[2].set_xticklabels(labs, fontsize=7); axs[2].legend(fontsize=7); axs[2].set_title("Eval metrics (5 seeds)")
+    fig.tight_layout(); fig.savefig(f"{PLOTS}/07_gamma_ablation.png", dpi=170); plt.close(fig)
+    print("plots written to", PLOTS)
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "all"
+    table = {"main": exp_main, "asym": exp_asym, "switch": exp_switch, "gamma": exp_gamma, "plots": make_plots}
+    for k in (table if cmd == "all" else [cmd]):
+        table[k]()
