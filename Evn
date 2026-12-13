@@ -1,0 +1,65 @@
+
+
+import gymnasium as gym
+import numpy as np
+from gymnasium import spaces
+
+NS, EW = 0, 1
+
+
+class TrafficLightEnv(gym.Env):
+    metadata = {"render_modes": []}
+
+    def __init__(self, max_queue=20, yellow_steps=2, lam_ns=0.8, lam_ew=0.4,
+                 mu=2, c_switch=2.0, max_steps=300):
+        super().__init__()
+        self.max_q = max_queue
+        self.yellow_steps = yellow_steps
+        self.lam = (lam_ns, lam_ew)
+        self.mu = mu
+        self.c_switch = c_switch
+        self.max_steps = max_steps
+
+        self.action_space = spaces.Discrete(2)  # 0: keep, 1: switch
+        # obs: [q_NS, q_EW, current_phase (0/1), yellow_countdown]
+        self.observation_space = spaces.Box(
+            low=np.array([0, 0, 0, 0]),
+            high=np.array([max_queue, max_queue, 1, yellow_steps]),
+            dtype=np.int32,
+        )
+
+  
+    def reset(self, seed=None, options=None):
+        super().reset(seed=seed)
+        self.q = [int(self.np_random.integers(2, 6)), int(self.np_random.integers(2, 6))]
+        self.phase = NS
+        self.yellow = 0
+        self.t = 0
+        return self._get_obs(), {}
+
+    def step(self, action):
+        # 1) stochastic Poisson arrivals on both approaches
+        for i in (NS, EW):
+            self.q[i] = min(self.max_q, self.q[i] + int(self.np_random.poisson(self.lam[i])))
+
+        # 2) signal logic
+        switch_cost = 0.0
+        switched = False
+        if self.yellow > 0:                       # clearance running: no throughput,
+            self.yellow -= 1                      # action is ignored
+        elif action == 1:                         # initiate switch (this step = 1st yellow step)
+            self.phase = 1 - self.phase
+            self.yellow = self.yellow_steps - 1
+            switch_cost = self.c_switch
+            switched = True
+        else:                                     # normal green servicing
+            self.q[self.phase] = max(0, self.q[self.phase] - self.mu)
+
+        # 3) reward, truncation
+        reward = -float(self.q[NS] ** 2 + self.q[EW] ** 2) - switch_cost
+        self.t += 1
+        truncated = self.t >= self.max_steps
+        return self._get_obs(), reward, False, truncated, {"switched": switched}
+
+    def _get_obs(self):
+        return np.array([self.q[NS], self.q[EW], self.phase, self.yellow], dtype=np.int32)
